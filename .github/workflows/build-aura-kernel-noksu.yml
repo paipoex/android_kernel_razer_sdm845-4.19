@@ -1,0 +1,164 @@
+name: Build Razer Aura Kernel (No KernelSU)
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_repo:
+        description: 'Kernel git repository URL'
+        required: true
+        default: 'https://github.com/Flicker-Android-Devices/android_kernel_razer_sdm845-4.19'
+      kernel_branch:
+        description: 'Kernel git branch'
+        required: true
+        default: 'seventeen'
+      ksu_removal_mode:
+        description: 'How to remove KernelSU'
+        type: choice
+        required: true
+        default: 'disable_kconfig'
+        options:
+          - disable_kconfig
+          - revert_commit
+      match_stock_vermagic:
+        description: 'Keep uname -r as 4.19.325-perf-g605582f138e2 for /vendor/lib/modules compatibility'
+        type: boolean
+        required: true
+        default: true
+      clang_revision:
+        description: 'AOSP prebuilt Clang revision (empty = auto-try clang-r596125 then latest)'
+        required: false
+        default: 'clang-r596125'
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            bc bison flex build-essential libssl-dev libelf-dev \
+            cpio zip unzip curl git device-tree-compiler python3 \
+            lld binutils-aarch64-linux-gnu gcc-aarch64-linux-gnu \
+            binutils-arm-linux-gnueabi gcc-arm-linux-gnueabi
+
+      - name: Clone kernel source
+        run: |
+          git clone --depth=50 -b "${{ github.event.inputs.kernel_branch }}" \
+            "${{ github.event.inputs.kernel_repo }}" kernel
+          cd kernel
+          git log -n 5 --oneline
+
+      - name: Remove KernelSU
+        working-directory: kernel
+        run: |
+          MODE="${{ github.event.inputs.ksu_removal_mode }}"
+          if [ "$MODE" = "revert_commit" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            if git cat-file -e be6141087e19^{commit} 2>/dev/null; then
+              git revert --no-edit be6141087e19
+            else
+              echo "Commit be6141087e19 not found in shallow history; fetching fuller history..."
+              git fetch --unshallow || true
+              git revert --no-edit be6141087e19
+            fi
+          fi
+          # Ensure CONFIG_KSU is disabled in aura.config regardless of mode
+          sed -i '/CONFIG_KSU/d' arch/arm64/configs/vendor/razer/aura.config || true
+          echo "# CONFIG_KSU is not set" >> arch/arm64/configs/vendor/razer/aura.config
+
+          if [ "${{ github.event.inputs.match_stock_vermagic }}" = "true" ]; then
+            # Keep UTS_RELEASE matching PixelOS boot.img (4.19.325-perf-g605582f138e2)
+            # so existing /vendor/lib/modules/*.ko (e.g. wlan.ko) continue to load.
+            sed -i '/CONFIG_LOCALVERSION/d' arch/arm64/configs/vendor/razer/aura.config
+            echo 'CONFIG_LOCALVERSION="-perf-g605582f138e2"' >> arch/arm64/configs/vendor/razer/aura.config
+            echo '# CONFIG_LOCALVERSION_AUTO is not set' >> arch/arm64/configs/vendor/razer/aura.config
+          fi
+
+      - name: Download AOSP Clang toolchain
+        run: |
+          git clone --depth=1 --filter=blob:none --no-checkout \
+            https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86 clang-repo
+          cd clang-repo
+          git sparse-checkout init --cone
+          REQ_CLANG="${{ github.event.inputs.clang_revision }}"
+          if [ -n "$REQ_CLANG" ] && git ls-tree --name-only HEAD | grep -qx "$REQ_CLANG"; then
+            TARGET_CLANG="$REQ_CLANG"
+          else
+            TARGET_CLANG=$(git ls-tree --name-only HEAD | grep -E '^clang-r[0-9]+$' | sort -V | tail -n 1)
+          fi
+          echo "Using AOSP Clang: $TARGET_CLANG"
+          git sparse-checkout set "$TARGET_CLANG"
+          git checkout HEAD
+          mv "$TARGET_CLANG" ../clang
+          cd ..
+          rm -rf clang-repo
+          "${PWD}/clang/bin/clang" --version
+
+      - name: Configure and build kernel
+        run: |
+          export PATH="${PWD}/clang/bin:${PATH}"
+          cd kernel
+          MAKE_ARGS=(
+            O=out
+            ARCH=arm64
+            LLVM=1
+            LLVM_IAS=1
+            CROSS_COMPILE=aarch64-linux-gnu-
+            CROSS_COMPILE_COMPAT=arm-linux-gnueabi-
+          )
+
+          make "${MAKE_ARGS[@]}" vendor/sdm845-perf_defconfig
+          ARCH=arm64 ./scripts/kconfig/merge_config.sh -m -O out \
+            out/.config arch/arm64/configs/vendor/razer/aura.config
+          if [ "${{ github.event.inputs.match_stock_vermagic }}" = "true" ]; then
+            ./scripts/config --file out/.config --set-str LOCALVERSION "-perf-g605582f138e2" --disable LOCALVERSION_AUTO
+          fi
+          make "${MAKE_ARGS[@]}" olddefconfig
+
+          # Verify KernelSU is completely disabled
+          if grep -q '^CONFIG_KSU=' out/.config; then
+            echo "ERROR: CONFIG_KSU is still enabled!"
+            grep 'KSU' out/.config
+            exit 1
+          fi
+          grep -E 'CONFIG_LOCALVERSION|CONFIG_LTO|CONFIG_CFI|KSU' out/.config || true
+
+          make "${MAKE_ARGS[@]}" -j"$(nproc)" Image.gz-dtb modules
+          make "${MAKE_ARGS[@]}" INSTALL_MOD_PATH="${PWD}/out/modules_inst" modules_install
+
+          echo "=== Built kernel release ==="
+          cat out/include/config/kernel.release
+          ls -lh out/arch/arm64/boot/Image*
+
+      - name: Package AnyKernel3 flashable zip
+        run: |
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git AnyKernel3
+          cd AnyKernel3
+          sed -i 's/do.devicecheck=1/do.devicecheck=1/' anykernel.sh
+          sed -i 's/device.name1=maguro/device.name1=aura/' anykernel.sh
+          sed -i 's/device.name2=toro/device.name2=/' anykernel.sh
+          sed -i 's|BLOCK=/dev/block/platform/omap/omap_hsmmc.0/by-name/boot;|BLOCK=auto;|' anykernel.sh
+          sed -i 's/IS_SLOT_DEVICE=0;/IS_SLOT_DEVICE=1;/' anykernel.sh
+          grep -E 'device\.name|BLOCK=|IS_SLOT_DEVICE' anykernel.sh || true
+          cp ../kernel/out/arch/arm64/boot/Image.gz-dtb .
+          zip -r9 ../AnyKernel3-aura-noksu.zip * -x .git .git/* README.md '*placeholder'
+
+      - name: Collect artifacts
+        run: |
+          mkdir -p dist/modules
+          cp kernel/out/arch/arm64/boot/Image.gz-dtb dist/
+          cp kernel/out/arch/arm64/boot/Image dist/ || true
+          cp kernel/out/.config dist/kernel.config
+          cp kernel/out/include/config/kernel.release dist/kernel.release
+          find kernel/out/modules_inst -name '*.ko' -exec cp {} dist/modules/ \;
+          cp AnyKernel3-aura-noksu.zip dist/
+          ls -lh dist/ dist/modules/
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: razer-aura-kernel-no-ksu
+          path: dist/
+          retention-days: 30
