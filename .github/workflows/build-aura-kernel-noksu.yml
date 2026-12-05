@@ -74,6 +74,8 @@ jobs:
             sed -i '/CONFIG_LOCALVERSION/d' arch/arm64/configs/vendor/razer/aura.config
             echo 'CONFIG_LOCALVERSION="-perf-g605582f138e2"' >> arch/arm64/configs/vendor/razer/aura.config
             echo '# CONFIG_LOCALVERSION_AUTO is not set' >> arch/arm64/configs/vendor/razer/aura.config
+            # Empty .scmversion stops scripts/setlocalversion --short from appending '+'
+            : > .scmversion
           fi
 
           # Commit working tree edits so scripts/setlocalversion does not append '+'
@@ -119,9 +121,18 @@ jobs:
           ARCH=arm64 ./scripts/kconfig/merge_config.sh -m -O out \
             out/.config arch/arm64/configs/vendor/razer/aura.config
           if [ "${{ github.event.inputs.match_stock_vermagic }}" = "true" ]; then
+            MAKE_ARGS+=(LOCALVERSION=)
             ./scripts/config --file out/.config --set-str LOCALVERSION "-perf-g605582f138e2" --disable LOCALVERSION_AUTO
           fi
           make "${MAKE_ARGS[@]}" olddefconfig
+
+          # Fail fast before full compile if kernelrelease has '+' or mismatches
+          KREL=$(make "${MAKE_ARGS[@]}" -s kernelrelease)
+          echo "Planned kernelrelease: $KREL"
+          if [ "${{ github.event.inputs.match_stock_vermagic }}" = "true" ] && [ "$KREL" != "4.19.325-perf-g605582f138e2" ]; then
+            echo "ERROR: Expected kernelrelease 4.19.325-perf-g605582f138e2, got $KREL"
+            exit 1
+          fi
 
           # Verify KernelSU is completely disabled
           if grep -q '^CONFIG_KSU=' out/.config; then
