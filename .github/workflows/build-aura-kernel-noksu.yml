@@ -76,6 +76,12 @@ jobs:
             echo '# CONFIG_LOCALVERSION_AUTO is not set' >> arch/arm64/configs/vendor/razer/aura.config
           fi
 
+          # Commit working tree edits so scripts/setlocalversion does not append '+'
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git diff --cached --quiet || git commit -m "build: disable KernelSU and pin localversion"
+
       - name: Download AOSP Clang toolchain
         run: |
           git clone --depth=1 --filter=blob:none --no-checkout \
@@ -129,7 +135,12 @@ jobs:
           make "${MAKE_ARGS[@]}" INSTALL_MOD_PATH="${PWD}/out/modules_inst" modules_install
 
           echo "=== Built kernel release ==="
-          cat out/include/config/kernel.release
+          KREL=$(cat out/include/config/kernel.release)
+          echo "$KREL"
+          if [ "${{ github.event.inputs.match_stock_vermagic }}" = "true" ] && [ "$KREL" != "4.19.325-perf-g605582f138e2" ]; then
+            echo "ERROR: Expected kernel.release 4.19.325-perf-g605582f138e2, got $KREL"
+            exit 1
+          fi
           ls -lh out/arch/arm64/boot/Image*
 
       - name: Package AnyKernel3 flashable zip
@@ -138,7 +149,7 @@ jobs:
           cd AnyKernel3
           sed -i 's/do.devicecheck=1/do.devicecheck=1/' anykernel.sh
           sed -i 's/device.name1=maguro/device.name1=aura/' anykernel.sh
-          sed -i 's/device.name2=toro/device.name2=/' anykernel.sh
+          sed -i '/device\.name[2-5]=/s/=.*/=/' anykernel.sh
           sed -i 's|BLOCK=/dev/block/platform/omap/omap_hsmmc.0/by-name/boot;|BLOCK=auto;|' anykernel.sh
           sed -i 's/IS_SLOT_DEVICE=0;/IS_SLOT_DEVICE=1;/' anykernel.sh
           grep -E 'device\.name|BLOCK=|IS_SLOT_DEVICE' anykernel.sh || true
