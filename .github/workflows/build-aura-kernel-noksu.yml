@@ -69,20 +69,16 @@ jobs:
           echo "# CONFIG_KSU is not set" >> arch/arm64/configs/vendor/razer/aura.config
 
           if [ "${{ github.event.inputs.match_stock_vermagic }}" = "true" ]; then
-            # Keep UTS_RELEASE matching PixelOS boot.img (4.19.325-perf-g605582f138e2)
-            # so existing /vendor/lib/modules/*.ko (e.g. wlan.ko) continue to load.
-            sed -i '/CONFIG_LOCALVERSION/d' arch/arm64/configs/vendor/razer/aura.config
-            echo 'CONFIG_LOCALVERSION="-perf-g605582f138e2"' >> arch/arm64/configs/vendor/razer/aura.config
-            echo '# CONFIG_LOCALVERSION_AUTO is not set' >> arch/arm64/configs/vendor/razer/aura.config
-            # Empty .scmversion stops scripts/setlocalversion --short from appending '+'
-            : > .scmversion
+            # Pin .scmversion so scripts/setlocalversion outputs -g605582f138e2
+            # while keeping stock CONFIG_LOCALVERSION="-perf" & LOCALVERSION_AUTO=y.
+            printf '%s' '-g605582f138e2' > .scmversion
           fi
 
-          # Commit working tree edits so scripts/setlocalversion does not append '+'
+          # Commit working tree edits cleanly
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -A
-          git diff --cached --quiet || git commit -m "build: disable KernelSU and pin localversion"
+          git diff --cached --quiet || git commit -m "build: disable KernelSU and pin scmversion"
 
       - name: Download AOSP Clang toolchain
         run: |
@@ -120,14 +116,11 @@ jobs:
           make "${MAKE_ARGS[@]}" vendor/sdm845-perf_defconfig
           ARCH=arm64 ./scripts/kconfig/merge_config.sh -m -O out \
             out/.config arch/arm64/configs/vendor/razer/aura.config
-          if [ "${{ github.event.inputs.match_stock_vermagic }}" = "true" ]; then
-            MAKE_ARGS+=(LOCALVERSION=)
-            ./scripts/config --file out/.config --set-str LOCALVERSION "-perf-g605582f138e2" --disable LOCALVERSION_AUTO
-          fi
           make "${MAKE_ARGS[@]}" olddefconfig
+          make "${MAKE_ARGS[@]}" -j"$(nproc)" prepare
 
           # Fail fast before full compile if kernelrelease has '+' or mismatches
-          KREL=$(make "${MAKE_ARGS[@]}" -s kernelrelease)
+          KREL=$(cat out/include/config/kernel.release)
           echo "Planned kernelrelease: $KREL"
           if [ "${{ github.event.inputs.match_stock_vermagic }}" = "true" ] && [ "$KREL" != "4.19.325-perf-g605582f138e2" ]; then
             echo "ERROR: Expected kernelrelease 4.19.325-perf-g605582f138e2, got $KREL"
